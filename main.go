@@ -1,10 +1,10 @@
 package main
 
 import (
+	"context"
 	"fmt"
-	"image/png"
+	"image/jpeg"
 	"io"
-	"io/ioutil"
 	"log"
 	"net/http"
 	"os"
@@ -22,6 +22,8 @@ import (
 	"github.com/shirou/gopsutil/mem"
 	"github.com/shirou/gopsutil/net"
 	"github.com/shirou/gopsutil/process"
+
+	"telegram_bot_go/internal/netutil"
 )
 
 // ///////////////////////////////////////////////////////////////////////////
@@ -88,8 +90,14 @@ func DownloadFile(fileURL, destination string) string {
 		os.MkdirAll(dir, 0755)
 	}
 
-	// Download the file
-	resp, err := http.Get(fileURL)
+	// Download the file with timeout and connection reuse
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileURL, nil)
+	if err != nil {
+		return "Error creating request: " + err.Error()
+	}
+	resp, err := netutil.DefaultClient.Do(req)
 	if err != nil {
 		return "Error downloading file: " + err.Error()
 	}
@@ -181,14 +189,17 @@ func captureScreen() (string, error) {
 		return "", err
 	}
 	ts := time.Now().Format("20060102150405")
-	file := fmt.Sprintf("%s.png", ts)
+	file := fmt.Sprintf("%s.jpg", ts)
 	path := filepath.Join(IMG_DIR, file)
 	f, err := os.Create(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	png.Encode(f, img)
+	// Use JPEG to significantly reduce file size for faster upload
+	if err := jpeg.Encode(f, img, &jpeg.Options{Quality: 80}); err != nil {
+		return "", err
+	}
 	return path, nil
 }
 
@@ -205,7 +216,8 @@ func getSystemInfo() string {
 
 func getCPUInfo() string {
 	infos, _ := cpu.Info()
-	perc, _ := cpu.Percent(time.Second, true)
+	// Use 0 interval to avoid a 1s blocking sample
+	perc, _ := cpu.Percent(0, true)
 	sb := strings.Builder{}
 	sb.WriteString("\n==== CPU INFO ====")
 	if len(infos) > 0 {
@@ -248,11 +260,10 @@ func getNetworkInfo() string {
 			sb.WriteString(fmt.Sprintf("\n    %s", addr.Addr))
 		}
 	}
-	resp, err := http.Get("https://api.ipify.org")
-	if err == nil {
-		b, _ := ioutil.ReadAll(resp.Body)
-		sb.WriteString(fmt.Sprintf("\n[+] Public IP: %s", string(b)))
-		resp.Body.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if s, err := netutil.GetString(ctx, "https://api.ipify.org"); err == nil {
+		sb.WriteString(fmt.Sprintf("\n[+] Public IP: %s", strings.TrimSpace(s)))
 	} else {
 		sb.WriteString("\n[!] Failed to fetch public IP")
 	}
@@ -271,12 +282,17 @@ func getProcessInfo() string {
 	ps, _ := process.Processes()
 	sb := strings.Builder{}
 	sb.WriteString("\n==== PROCESS INFO ====")
+	max := 100
+	count := 0
 	for _, p := range ps {
 		name, _ := p.Name()
-		cpuP, _ := p.CPUPercent()
 		memP, _ := p.MemoryPercent()
-		sb.WriteString(fmt.Sprintf("\n[+] PID:%d %s CPU:%.2f%% MEM:%.2f%%",
-			p.Pid, name, cpuP, memP))
+		sb.WriteString(fmt.Sprintf("\n[+] PID:%d %s MEM:%.2f%%",
+			p.Pid, name, memP))
+		count++
+		if count >= max {
+			break
+		}
 	}
 	return sb.String()
 }
@@ -328,12 +344,11 @@ func main() {
 
 	// send startup info
 	user, _ := os.UserHomeDir()
-	resp, err := http.Get("https://api.ipify.org?format=text")
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	ip := "No IP"
-	if err == nil {
-		b, _ := ioutil.ReadAll(resp.Body)
-		ip = string(b)
-		resp.Body.Close()
+	if s, err := netutil.GetString(ctx, "https://api.ipify.org?format=text"); err == nil {
+		ip = strings.TrimSpace(s)
 	}
 	bot.Send(tgbotapi.NewMessage(STARTUP_CHAT,
 		fmt.Sprintf("%s %s %s",
@@ -341,7 +356,9 @@ func main() {
 			time.Now().Format("Jan 02, 2006 03:04:05 PM"),
 		)))
 
-	updates := bot.GetUpdatesChan(tgbotapi.NewUpdate(0))
+	u := tgbotapi.NewUpdate(0)
+	u.Timeout = 60 // enable long polling to reduce CPU and network churn
+	updates := bot.GetUpdatesChan(u)
 
 	for update := range updates {
 		if update.Message == nil {
